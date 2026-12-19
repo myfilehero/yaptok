@@ -1,12 +1,10 @@
 import "server-only";
 import { cache } from "react";
-import { createClient as createSupabaseClient } from "@supabase/supabase-js";
 import { getCurrentUser } from "@/lib/auth";
-import { FALLBACK_MODES, evaluateFlag, isFlagMode, type Flag } from "@/lib/flags-core";
-import { readSupabaseConfig } from "@/lib/supabase/env";
+import { FALLBACK_MODES, evaluateFlag, type Flag } from "@/lib/flags-core";
+import { queryFlags } from "@/src/db/queries.ts";
 
 export type FlagsResult = {
-  /** "table" when read from public.feature_flags, "fallback" otherwise. */
   source: "table" | "fallback";
   flags: Flag[];
 };
@@ -25,48 +23,55 @@ function fallback(): FlagsResult {
   };
 }
 
+const FLAGS_TTL_MS = 120_000;
+let cachedFlags: { value: FlagsResult; expiresAt: number } | null = null;
+let inflightFlags: Promise<FlagsResult> | null = null;
+
+export function invalidateFlagsCache() {
+  cachedFlags = null;
+  inflightFlags = null;
+}
+
 /**
- * All flags, read once per request (React cache dedupes the calls).
- * Flags are public, so this uses a plain client without the session cookie.
+ * All flags, cached briefly across requests and deduplicated per render pass.
  */
 export const getFlags = cache(async (): Promise<FlagsResult> => {
-  const config = readSupabaseConfig();
-  if (!config) return fallback();
-
-  const supabase = createSupabaseClient(config.url, config.key, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-  const { data, error } = await supabase
-    .from("feature_flags")
-    .select("key, label, description, mode, users, updated_at")
-    .order("key");
-  if (error || !data) return fallback();
-
-  return {
-    source: "table",
-    flags: data
-      .filter((row) => isFlagMode(row.mode))
-      .map((row) => ({ ...row, users: row.users ?? [] }) as Flag),
-  };
+  const now = Date.now();
+  if (cachedFlags && cachedFlags.expiresAt > now) {
+    return cachedFlags.value;
+  }
+  if (!inflightFlags) {
+    inflightFlags = (async () => {
+      try {
+        const flags = await queryFlags();
+        const result: FlagsResult = flags.length === 0 ? fallback() : { source: "table", flags };
+        cachedFlags = { value: result, expiresAt: Date.now() + FLAGS_TTL_MS };
+        return result;
+      } catch (error) {
+        console.error("Failed to load feature flags:", error);
+        return fallback();
+      } finally {
+        inflightFlags = null;
+      }
+    })();
+  }
+  return inflightFlags;
 });
 
 /**
  * Is the feature on for this person?
- * Leave userId out to check the person making the request.
- * Pass null to check for a signed out visitor.
  */
 export async function flagOn(key: string, userId?: string | null): Promise<boolean> {
   const { flags } = await getFlags();
+  const flag = flags.find((f) => f.key === key);
+  if (!flag || flag.mode === "off") return false;
+  if (flag.mode === "everyone") return true;
   const id = userId === undefined ? ((await getCurrentUser())?.id ?? null) : userId;
-  return evaluateFlag(
-    flags.find((f) => f.key === key),
-    id,
-  );
+  return evaluateFlag(flag, id);
 }
 
 /**
  * Every flag evaluated for one person, for the browser store.
- * Only true or false goes to the browser, never the user id lists.
  */
 export async function evaluateAllFlags(userId: string | null): Promise<Record<string, boolean>> {
   const { flags } = await getFlags();

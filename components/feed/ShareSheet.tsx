@@ -6,14 +6,15 @@ import { readCreators, type Creator } from "@/lib/discover/types";
 import { socialErrorText } from "@/lib/feed/format";
 import { readThreads } from "@/lib/social/messages";
 import { useFlag, useSession } from "@/lib/store/session";
-import { LinkIcon, ShareIcon } from "@/components/icons";
-import type { Clip } from "@/lib/feed/types";
+import { DownloadIcon, LinkIcon, ShareIcon } from "@/components/icons";
+import { clipDownloadUrl, type Clip } from "@/lib/feed/types";
+import { downloadClipWithWatermark } from "@/lib/feed/watermark";
 import { callRpc } from "@/lib/social/client";
 import { useFeed } from "@/lib/store/feed";
 import { useUi } from "@/lib/store/ui";
 import { Sheet } from "./Sheet";
 
-/** Share a clip: copy its link, or hand it to the phone's own share sheet. */
+/** Share a clip: copy its link, download it, or hand it to the phone's own share sheet. */
 export function ShareSheet({ clip, signedIn }: { clip: Clip; signedIn: boolean }) {
   const openSheet = useFeed((s) => s.openSheet);
   const patch = useFeed((s) => s.patch);
@@ -22,12 +23,14 @@ export function ShareSheet({ clip, signedIn }: { clip: Clip; signedIn: boolean }
   // The sheet only ever opens after a tap, in the browser, so window is there.
   const [url] = useState(() => `${window.location.origin}/v/${clip.id}`);
   const [canShare] = useState(() => typeof navigator.share === "function");
+  const downloadUrl = clipDownloadUrl(clip);
 
   // Send to: the people you talked to last, then the people you follow.
   const messagesOn = useFlag("messages") && signedIn;
   const me = useSession((s) => s.user?.username ?? null);
   const [people, setPeople] = useState<Creator[]>([]);
   const [sent, setSent] = useState<Record<string, true>>({});
+  const [dlPct, setDlPct] = useState<number | null>(null);
   useEffect(() => {
     if (!messagesOn || !me) return;
     let cancelled = false;
@@ -85,6 +88,20 @@ export function ShareSheet({ clip, signedIn }: { clip: Clip; signedIn: boolean }
     }
   }
 
+  async function downloadWithWatermark() {
+    if (!downloadUrl || dlPct !== null) return;
+    setDlPct(0);
+    showToast("Adding YapTok watermark...");
+    try {
+      const res = await downloadClipWithWatermark(clip, (pct) => setDlPct(pct));
+      showToast(res.watermarked ? "Saved clip with YapTok watermark" : "Clip downloaded");
+    } catch {
+      showToast("Could not download this clip right now.");
+    } finally {
+      setDlPct(null);
+    }
+  }
+
   return (
     <Sheet title="Share" onClose={close}>
       <div className="space-y-3 p-4 pb-[max(16px,env(safe-area-inset-bottom))]">
@@ -104,11 +121,23 @@ export function ShareSheet({ clip, signedIn }: { clip: Clip; signedIn: boolean }
           </div>
         )}
         <input aria-label="Link to this clip" readOnly value={url} onFocus={(e) => e.currentTarget.select()} className="field text-[14px]" data-share-url />
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button type="button" onClick={() => void copy()} className="btn-primary flex-1" data-share-copy>
             <LinkIcon className="h-5 w-5" />
             Copy link
           </button>
+          {downloadUrl && (
+            <button
+              type="button"
+              disabled={dlPct !== null}
+              onClick={() => void downloadWithWatermark()}
+              className="btn-ghost flex-1"
+              data-share-download
+            >
+              <DownloadIcon className="h-5 w-5" />
+              {dlPct !== null ? `Saving ${dlPct}%` : "Download"}
+            </button>
+          )}
           {canShare && (
             <button type="button" onClick={() => void native()} className="btn-ghost flex-1">
               <ShareIcon className="h-5 w-5" />

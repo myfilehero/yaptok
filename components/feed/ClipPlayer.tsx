@@ -4,6 +4,7 @@ import type Hls from "hls.js";
 import { useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { HeartIcon, PlayIcon } from "@/components/icons";
 import { clipLength } from "@/lib/feed/format";
+import { LARGE_BURST_SPARKLES } from "@/lib/feed/like-burst";
 import { DOUBLE_TAP_MS, FAST_RATE, HOLD_MS, holdAction, isDoubleTap, movedTooFar, scrubTime, type HoldAction } from "@/lib/feed/gestures";
 
 /** Safari (desktop and iOS) plays HLS itself; everybody else gets hls.js. */
@@ -13,20 +14,18 @@ function preferNative(video: HTMLVideoElement): boolean {
   return /safari/i.test(ua) && !/chrome|chromium|crios|android|edg/i.test(ua);
 }
 
+function isHlsSource(src: string): boolean {
+  return src.split("?")[0].toLowerCase().endsWith(".m3u8");
+}
+
 export type ClipPlayerHandle = { togglePlay: () => void };
 
+type Burst = { id: number; x: number; y: number; tilt: number };
+
 /**
- * One clip's video.
- *   active   the stream is open and playing, on a loop
- *   preload  the stream is open and buffering its first seconds, paused, so
- *            the swipe to it starts at once
- *   poster   only the cover image
- * Browsers only autoplay without sound, so the feed starts muted; the sound
- * button in the feed turns it on for this clip and every one after it.
- * A tap plays or pauses. With `gestures`: a double tap likes (and a single
- * tap waits a moment to see if a second one comes), a held finger pauses, and
- * a finger held on the right third plays at double speed until it lifts.
- * With `scrub` the bar at the bottom can be dragged.
+ * One clip's video. Plays both HLS playlists and direct R2 video objects
+ * (MP4, MOV, WebM, MKV), with tap-coordinate spring heart bursts and smooth
+ * gesture scrubbing.
  */
 export function ClipPlayer({
   src,
@@ -36,6 +35,8 @@ export function ClipPlayer({
   cover = true,
   gestures = false,
   scrub = false,
+  mediaMissing = false,
+  mine = false,
   ref,
   onWatched,
   onDoubleTap,
@@ -51,6 +52,9 @@ export function ClipPlayer({
   gestures?: boolean;
   /** The bar can be dragged (the scrub flag). */
   scrub?: boolean;
+  /** True when the clip row exists but its file is missing from server storage. */
+  mediaMissing?: boolean;
+  mine?: boolean;
   ref?: Ref<ClipPlayerHandle>;
   /** Called with the seconds played when the clip leaves the screen. */
   onWatched?: (seconds: number) => void;
@@ -62,26 +66,44 @@ export function ClipPlayer({
   const [paused, setPaused] = useState(false);
   const [progress, setProgress] = useState(0);
   const [failed, setFailed] = useState(false);
+  const [reloadSeq, setReloadSeq] = useState(0);
+  const autoRetriedRef = useRef(false);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const [held, setHeld] = useState<HoldAction | null>(null);
-  const [burst, setBurst] = useState(0);
+  const [bursts, setBursts] = useState<Burst[]>([]);
   const [scrubbing, setScrubbing] = useState<{ at: number; total: number } | null>(null);
   const press = useRef<{ x: number; y: number; timer: ReturnType<typeof setTimeout> | undefined } | null>(null);
   const lastTap = useRef(0);
+  const burstSeq = useRef(0);
   const single = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const swallowClick = useRef(false);
-  const open = mode !== "poster" && src !== null;
+  const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
+  const open = mode !== "poster" && src !== null && !mediaMissing;
   const active = mode === "active";
+  const isHls = src !== null && isHlsSource(src);
+  const directSrc = open && !isHls ? src : undefined;
+  const frameReady = Boolean(src && loadedSrc === src);
 
-  // Open the stream for the clip on screen and the next one; let it go otherwise.
+  useEffect(() => {
+    autoRetriedRef.current = false;
+  }, [src]);
+
+  // Open HLS playlists via hls.js or native Safari; direct MP4/WebM streams bind immediately on <video src>.
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !open || !src) return;
     let hls: Hls | null = null;
     let cancelled = false;
-    setFailed(false);
-    if (preferNative(video)) {
+
+    if (!isHls || preferNative(video)) {
       video.preload = "auto";
-      video.src = src;
+      if (isHls) {
+        video.src = src;
+      }
+      if (reloadSeq > 0) {
+        video.src = src;
+        video.load();
+      }
     } else {
       void import("hls.js").then(({ default: HlsClass }) => {
         if (cancelled) return;
@@ -89,7 +111,6 @@ export function ClipPlayer({
           video.src = src;
           return;
         }
-        // A short clip: a small buffer is plenty, and keeps the next clip's preload cheap.
         hls = new HlsClass({ maxBufferLength: 10, backBufferLength: 10, capLevelToPlayerSize: true });
         hls.on(HlsClass.Events.ERROR, (_e, data) => {
           if (!data.fatal || !hls) return;
@@ -103,13 +124,16 @@ export function ClipPlayer({
     }
     return () => {
       cancelled = true;
+      clearTimeout(retryTimerRef.current);
       video.pause();
-      hls?.destroy();
-      video.removeAttribute("src");
-      video.load();
+      if (hls) {
+        hls.destroy();
+        video.removeAttribute("src");
+        video.load();
+      }
       setProgress(0);
     };
-  }, [open, src]);
+  }, [open, src, isHls, reloadSeq]);
 
   // Play while on screen; pause and rewind when it is the one waiting.
   useEffect(() => {
@@ -121,10 +145,9 @@ export function ClipPlayer({
     }
     let cancelled = false;
     const play = () => {
+      video.muted = muted;
       video.play().catch((err: unknown) => {
         if (cancelled) return;
-        // Sound without a tap was refused (a fresh visit): start muted instead.
-        // Only that refusal: a play() cut short by the stream attaching is not one.
         if (!video.muted && err instanceof DOMException && err.name === "NotAllowedError") {
           video.muted = true;
           onSoundBlocked?.();
@@ -133,7 +156,6 @@ export function ClipPlayer({
       });
     };
     play();
-    // The stream may not be attached yet on the first clip: try again when it can play.
     video.addEventListener("canplay", play, { once: true });
     return () => {
       cancelled = true;
@@ -143,12 +165,11 @@ export function ClipPlayer({
       try {
         video.currentTime = 0;
       } catch {
-        // Not seekable yet: nothing to rewind.
+        // Not seekable yet.
       }
     };
-    // onWatched is read when the clip leaves; a new function must not restart playback.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, open]);
+  }, [active, open, src, reloadSeq]);
 
   useEffect(() => {
     if (videoRef.current) videoRef.current.muted = muted;
@@ -170,7 +191,6 @@ export function ClipPlayer({
     if (held === "fast") video.playbackRate = 1;
     else void video.play().catch(() => setPaused(true));
     setHeld(null);
-    // The lift that ends a hold is not a tap.
     swallowClick.current = true;
   };
 
@@ -184,29 +204,75 @@ export function ClipPlayer({
     setProgress(video.duration > 0 ? t / video.duration : 0);
   };
 
+  function spawnBurst(clientX: number, clientY: number, el: HTMLElement) {
+    const box = el.getBoundingClientRect();
+    const x = box.width > 0 ? Math.min(84, Math.max(16, ((clientX - box.left) / box.width) * 100)) : 50;
+    const y = box.height > 0 ? Math.min(82, Math.max(18, ((clientY - box.top) / box.height) * 100)) : 50;
+    const id = ++burstSeq.current;
+    const tilt = id % 2 === 0 ? -12 : 10;
+    setBursts((prev) => [...prev.slice(-4), { id, x, y, tilt }]);
+    setTimeout(() => {
+      setBursts((prev) => prev.filter((b) => b.id !== id));
+    }, 820);
+  }
+
   return (
-    <div className="absolute inset-0" data-clip-player={mode}>
+    <div className="absolute inset-0 bg-black" data-clip-player={mode}>
       <video
         ref={videoRef}
+        src={directSrc}
         poster={poster ?? undefined}
+        autoPlay={active && Boolean(directSrc)}
         loop
         playsInline
         muted={muted}
-        preload="none"
-        onPlay={() => setPaused(false)}
+        preload={open ? "auto" : "none"}
+        onLoadedData={() => {
+          if (src) setLoadedSrc(src);
+          setFailed(false);
+        }}
+        onPlaying={() => {
+          if (src) setLoadedSrc(src);
+          setPaused(false);
+          setFailed(false);
+        }}
+        onPlay={() => {
+          setPaused(false);
+          setFailed(false);
+        }}
         onPause={() => setPaused(true)}
+        onError={(e) => {
+          const el = e.currentTarget;
+          if (!open || !src || !el.getAttribute("src")) return;
+          if (!autoRetriedRef.current && el.error?.code === 2) {
+            autoRetriedRef.current = true;
+            clearTimeout(retryTimerRef.current);
+            retryTimerRef.current = setTimeout(() => setReloadSeq((n) => n + 1), 400);
+            return;
+          }
+          setFailed(true);
+        }}
         onTimeUpdate={(e) => {
           const v = e.currentTarget;
           if (v.duration > 0) setProgress(v.currentTime / v.duration);
         }}
-        className={`h-full w-full bg-black ${cover ? "object-cover" : "object-contain"}`}
+        className={`relative h-full w-full transition-opacity duration-150 ${poster && !frameReady ? "opacity-0" : "opacity-100"} ${cover ? "object-cover" : "object-contain"}`}
       />
+      {poster && !frameReady && (
+        // eslint-disable-next-line @next/next/no-img-element -- instant poster frame above video until first frame decodes
+        <img
+          src={poster}
+          alt=""
+          aria-hidden
+          className={`pointer-events-none absolute inset-0 z-[1] h-full w-full ${cover ? "object-cover" : "object-contain"}`}
+        />
+      )}
       <button
         type="button"
         aria-label={paused ? "Play" : "Pause"}
         data-clip-tap
         data-held={held ?? undefined}
-        className="absolute inset-0 cursor-pointer select-none [-webkit-touch-callout:none]"
+        className="absolute inset-0 z-[2] cursor-pointer select-none [-webkit-touch-callout:none]"
         onContextMenu={(e) => gestures && e.preventDefault()}
         onPointerDown={(e) => {
           if (!gestures || !active) return;
@@ -236,12 +302,11 @@ export function ClipPlayer({
             swallowClick.current = false;
             return;
           }
-          // The keyboard (detail 0) and players without gestures act at once.
           if (!gestures || e.detail === 0) return togglePlay();
           clearTimeout(single.current);
           if (isDoubleTap(e.timeStamp, lastTap.current)) {
             lastTap.current = 0;
-            setBurst((n) => n + 1);
+            spawnBurst(e.clientX, e.clientY, e.currentTarget);
             onDoubleTap?.();
             return;
           }
@@ -249,32 +314,84 @@ export function ClipPlayer({
           single.current = setTimeout(togglePlay, DOUBLE_TAP_MS);
         }}
       >
-        {burst > 0 && (
-          <span key={burst} aria-hidden data-heart-burst className="heart-burst pointer-events-none absolute left-1/2 top-1/2">
-            <HeartIcon className="h-28 w-28 text-[var(--accent)] drop-shadow-lg" />
+        {bursts.map((b) => (
+          <span
+            key={b.id}
+            aria-hidden
+            data-heart-burst
+            className="pointer-events-none absolute"
+            style={{ left: `${b.x}%`, top: `${b.y}%`, ["--burst-tilt" as string]: `${b.tilt}deg` }}
+          >
+            <span className="burst-ring absolute left-1/2 top-1/2 h-24 w-24 rounded-full border-2 border-[#ff3b7f]/85" />
+            {LARGE_BURST_SPARKLES.map((sp) => (
+              <span
+                key={sp.id}
+                data-like-sparkle
+                className="sparkle-burst pointer-events-none absolute left-1/2 top-1/2"
+                style={{
+                  width: `${sp.size}px`,
+                  height: `${sp.size}px`,
+                  color: sp.color,
+                  ["--sx" as string]: `${sp.dx}px`,
+                  ["--sy" as string]: `${sp.dy}px`,
+                  ["--sparkle-delay" as string]: `${sp.delayMs}ms`,
+                }}
+              >
+                {sp.shape === "star" ? (
+                  <svg viewBox="0 0 12 12" className="h-full w-full fill-current">
+                    <path d="M6 0 7.5 4.5 12 6 7.5 7.5 6 12 4.5 7.5 0 6 4.5 4.5Z" />
+                  </svg>
+                ) : (
+                  <span className="block h-full w-full rounded-full bg-current shadow-[0_0_8px_currentColor]" />
+                )}
+              </span>
+            ))}
+            <span className="heart-burst absolute left-1/2 top-1/2">
+              <HeartIcon gradient className="h-24 w-24 drop-shadow-[0_12px_28px_rgba(255,46,99,0.7)]" />
+            </span>
+          </span>
+        ))}
+        {held === "fast" && (
+          <span className="over-video anim-pop absolute left-1/2 top-6 -translate-x-1/2 rounded-full border border-white/15 bg-black/65 px-3.5 py-1 text-[13px] font-semibold text-white backdrop-blur-md">
+            2x speed
           </span>
         )}
-        {held === "fast" && (
-          <span className="over-video absolute left-1/2 top-6 -translate-x-1/2 rounded-full bg-black/55 px-3 py-1 text-[13px] font-medium text-white">2x speed</span>
-        )}
         {active && paused && !held && scrubbing === null && !failed && src && (
-          <span className="absolute left-1/2 top-1/2 grid h-[72px] w-[72px] -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full bg-black/45">
-            <PlayIcon className="h-10 w-10 text-white" />
+          <span className="anim-pop absolute left-1/2 top-1/2 grid h-[72px] w-[72px] -translate-x-1/2 -translate-y-1/2 place-items-center rounded-full border border-white/15 bg-black/50 backdrop-blur-md shadow-2xl">
+            <PlayIcon className="h-10 w-10 translate-x-0.5 text-white" />
           </span>
         )}
       </button>
-      {(failed || !src) && active && (
-        <p className="over-video pointer-events-none absolute inset-x-6 top-1/2 -translate-y-1/2 text-center text-[14px] text-white">
-          This clip can&apos;t play right now.
-        </p>
+      {(failed || !src || mediaMissing) && active && (
+        <div data-no-swipe className="over-video absolute inset-x-6 top-1/2 z-20 -translate-y-1/2 text-center text-white">
+          <p className="pointer-events-none text-[14px] leading-5">
+            {mediaMissing
+              ? mine
+                ? "This clip's video file was lost on an older container. Delete it or upload it again."
+                : "This clip is no longer available."
+              : "This clip can't play right now."}
+          </p>
+          {!mediaMissing && src && (
+            <button
+              type="button"
+              onClick={() => {
+                autoRetriedRef.current = false;
+                setFailed(false);
+                setReloadSeq((n) => n + 1);
+              }}
+              className="mt-3 rounded-full border border-white/25 bg-black/65 px-4 py-1.5 text-[13px] font-medium text-white backdrop-blur-md hover:bg-black/85"
+            >
+              Tap to retry
+            </button>
+          )}
+        </div>
       )}
       {active && !scrub && (
-        <div aria-hidden className="absolute inset-x-0 bottom-0 h-[3px] bg-white/25">
-          <div className="h-full bg-[var(--brand)]" style={{ width: `${Math.round(progress * 1000) / 10}%` }} />
+        <div aria-hidden className="absolute inset-x-0 bottom-0 h-[3px] bg-white/20">
+          <div className="h-full bg-[var(--brand)] transition-[width] duration-150" style={{ width: `${Math.round(progress * 1000) / 10}%` }} />
         </div>
       )}
       {active && scrub && (
-        // A tall touch target around a thin bar. Drags here move through the clip, not the feed.
         <div
           role="slider"
           tabIndex={0}
@@ -284,7 +401,7 @@ export function ClipPlayer({
           aria-valuenow={Math.round(progress * 100)}
           data-no-swipe
           data-scrub
-          className="group absolute inset-x-0 bottom-0 flex h-6 cursor-pointer touch-none items-end"
+          className="group absolute inset-x-0 bottom-0 z-20 flex h-6 cursor-pointer touch-none items-end"
           onPointerDown={(e) => {
             e.currentTarget.setPointerCapture(e.pointerId);
             seekTo(e.clientX, e.currentTarget);
@@ -300,12 +417,14 @@ export function ClipPlayer({
           }}
         >
           {scrubbing !== null && (
-            <span className="over-video absolute bottom-8 left-1/2 -translate-x-1/2 rounded-full bg-black/60 px-3 py-1 text-[14px] font-medium tabular-nums text-white">
+            <span className="over-video anim-pop absolute bottom-8 left-1/2 -translate-x-1/2 rounded-full border border-white/15 bg-black/75 px-3.5 py-1 text-[14px] font-semibold tabular-nums text-white backdrop-blur-md">
               {clipLength(scrubbing.at)} / {clipLength(scrubbing.total)}
             </span>
           )}
-          <div className={`w-full bg-white/25 transition-[height] group-hover:h-[6px] ${scrubbing !== null ? "h-[6px]" : "h-[3px]"}`}>
-            <div className="h-full bg-[var(--brand)]" style={{ width: `${Math.round(progress * 1000) / 10}%` }} />
+          <div className={`w-full bg-white/25 transition-[height] duration-150 group-hover:h-[6px] ${scrubbing !== null ? "h-[6px]" : "h-[3px]"}`}>
+            <div className="relative h-full bg-[var(--brand)]" style={{ width: `${Math.round(progress * 1000) / 10}%` }}>
+              <span className="absolute right-0 top-1/2 h-3 w-3 -translate-y-1/2 translate-x-1/2 scale-0 rounded-full bg-white shadow-md transition-transform duration-150 group-hover:scale-100" />
+            </div>
           </div>
         </div>
       )}

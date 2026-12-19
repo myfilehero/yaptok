@@ -14,7 +14,7 @@ export type MediaStorage = {
   /** The object as text, or null when it does not exist. */
   getText(key: string): Promise<string | null>;
   /** A presigned GET link to the object. Made locally, no request to R2. */
-  presign(key: string, expiresIn: number): Promise<string>;
+  presign(key: string, expiresIn: number, downloadFilename?: string): Promise<string>;
 };
 
 export type MediaContext = {
@@ -37,7 +37,7 @@ const PROXIED: Record<string, string> = {
   vtt: "text/vtt; charset=utf-8",
 };
 /** Files the route redirects to R2 for. */
-const REDIRECTED = new Set(["m4s", "mp4", "webp", "jpg"]);
+const REDIRECTED = new Set(["m4s", "mp4", "mov", "webm", "mkv", "m4v", "webp", "jpg"]);
 
 function fail(status: number, error: string): MediaResult {
   return {

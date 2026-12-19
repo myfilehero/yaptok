@@ -2,21 +2,23 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { FlagIcon, ShieldIcon, TrashIcon } from "@/components/icons";
+import { DownloadIcon, FlagIcon, ShieldIcon, TrashIcon } from "@/components/icons";
 import { socialErrorText } from "@/lib/feed/format";
-import type { Clip } from "@/lib/feed/types";
+import { clipDownloadUrl, type Clip } from "@/lib/feed/types";
+import { downloadClipWithWatermark } from "@/lib/feed/watermark";
 import { callRpc, loginUrl } from "@/lib/social/client";
 import { useFeed } from "@/lib/store/feed";
 import { useFlag, useSession } from "@/lib/store/session";
 import { useUi } from "@/lib/store/ui";
 
-/** The "more" button on a clip: report it, delete it if it is yours, open it in the admin panel if you are an admin. */
+/** The "more" action menu on a clip: direct download, report, delete, or admin inspect. */
 export function ClipMenu({ clip, signedIn, children }: { clip: Clip; signedIn: boolean; children: ReactNode }) {
   const router = useRouter();
   const reports = useFlag("reports");
   const admin = useSession((s) => s.admin);
   const [open, setOpen] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const [dlPct, setDlPct] = useState<number | null>(null);
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -37,8 +39,11 @@ export function ClipMenu({ clip, signedIn, children }: { clip: Clip; signedIn: b
     };
   }, [open]);
 
+  const downloadUrl = clipDownloadUrl(clip);
   const canReport = reports && !clip.mine;
-  if (!canReport && !clip.mine && !admin) return null;
+  if (!downloadUrl && !clip.mine && !admin && !canReport) {
+    return null;
+  }
 
   async function remove() {
     const res = await callRpc("delete_video", { video_id: clip.id });
@@ -48,7 +53,7 @@ export function ClipMenu({ clip, signedIn, children }: { clip: Clip; signedIn: b
     router.refresh();
   }
 
-  const row = "flex h-11 w-full items-center gap-3 px-4 text-left text-[14px] text-text hover:bg-hover";
+  const row = "flex h-11 w-full items-center gap-3 px-4 text-left text-[14px] text-text transition-colors hover:bg-hover";
   return (
     <div ref={ref} className="relative" data-no-swipe>
       <button
@@ -61,12 +66,38 @@ export function ClipMenu({ clip, signedIn, children }: { clip: Clip; signedIn: b
           setOpen(!open);
           setConfirming(false);
         }}
-        className="grid h-12 w-12 place-items-center rounded-full bg-black/35 backdrop-blur-sm desk:bg-white/10 desk:hover:bg-white/20"
+        className="juicy-btn grid h-11 w-11 place-items-center rounded-full border border-white/10 bg-black/45 backdrop-blur-md transition-all duration-200 hover:scale-110 hover:border-white/25 hover:bg-black/65"
       >
         {children}
       </button>
       {open && (
-        <div role="menu" style={{ boxShadow: "var(--menu-shadow)" }} className="absolute bottom-14 right-0 z-40 w-[220px] overflow-hidden rounded-xl bg-surface py-1">
+        <div role="menu" style={{ boxShadow: "var(--menu-shadow)" }} className="anim-menu absolute bottom-14 right-0 z-40 w-[220px] overflow-hidden rounded-2xl border border-divider bg-surface py-1">
+          {downloadUrl && (
+            <button
+              role="menuitem"
+              type="button"
+              disabled={dlPct !== null}
+              onClick={async () => {
+                setOpen(false);
+                if (dlPct !== null) return;
+                setDlPct(0);
+                useUi.getState().showToast("Adding YapTok watermark...");
+                try {
+                  const res = await downloadClipWithWatermark(clip, (pct) => setDlPct(pct));
+                  useUi.getState().showToast(res.watermarked ? "Saved clip with YapTok watermark" : "Clip downloaded");
+                } catch {
+                  useUi.getState().showToast("Could not download this clip right now.");
+                } finally {
+                  setDlPct(null);
+                }
+              }}
+              className={row}
+              data-menu-download
+            >
+              <DownloadIcon className="h-5 w-5 text-icon" />
+              {dlPct !== null ? `Saving ${dlPct}%...` : "Download video"}
+            </button>
+          )}
           {canReport && (
             <button
               role="menuitem"
